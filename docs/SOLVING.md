@@ -17,6 +17,10 @@ did not on both; each step cites the experiment that set it. A new vehicle start
    at most `MAX_STEP` of each variable's size (`scale`), the gradient the optimum's sensitivity to the data (envelope
    theorem), the outer loop `trust_region` on the design over its size. The whoop: course 1.5775 and lap 3.7440 against
    all-at-once 1.5766 and 3.7438 (runq 6041, 6042).
+   Constraints on the design beyond its box go as `constraints` (design -> values, Jacobian; feasible at 0 and above): each
+   step is the BFGS model's QP on their linearisation, corrected back onto any the step's curvature broke, the BFGS on
+   the Lagrangian's curvature. A `feasible` check alone halves a failing step, which stalls when the start sits on a
+   constraint with the gradient across it (the rocket's packing at its stock, 2026-11-29).
    Several missions or scenarios (a chained problem): their weighted sum by default; `missions=True` with
    `optimise(risk=beta)` their conditional value at risk (`cvar`, the mean of the worst `beta` share), each mission's
    objective and gradient from its own stages' multipliers (`envelope.mission_parts`), the outer loop on the bounds alone.

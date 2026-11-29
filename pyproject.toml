@@ -9,7 +9,7 @@ description = "Trajectory optimisation in JAX on the GPU: interior-point solver,
 license = "MIT"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["jax>=0.4.30", "numpy>=1.26"]
+dependencies = ["jax>=0.4.30", "numpy>=1.26", "scipy>=1.11"]  # (scipy: the outer loop's constrained QP step)
 
 [project.optional-dependencies]
 test = ["pytest>=8", "ruff==0.14.0", "vulture==2.14", "scipy>=1.11"]

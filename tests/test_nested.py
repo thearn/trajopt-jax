@@ -58,6 +58,22 @@ def test_nested_trust_region_finds_the_closed_form_design() -> None:
     assert any(line['step'] for line in inner.log)  # (the far designs reached in warm steps of at most MAX_STEP)
 
 
+def test_trust_region_slides_along_a_constraint_it_starts_on() -> None:
+    # (the rocket's geometry starts on its packing limits with the gradient across them: a step halved until feasible
+    # never moved, 2026-11-29). Nearest the point (2, 2) within the unit disk, from (0, 1) on its edge.
+    def fg(z: np.ndarray) -> tuple[float, np.ndarray]:
+        return float(np.sum((z - 2.0) ** 2)), 2 * (z - 2.0)
+
+    def disk(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return np.array([1.0 - z @ z]), -2 * z[None, :]
+
+    lo, hi, z0 = np.full(2, -5.0), np.full(2, 5.0), np.array([0.0, 1.0])
+    out = trust_region(fg, z0, lo, hi, maxiter=60, constraints=disk)
+    assert out['z'] == pytest.approx(np.full(2, math.sqrt(0.5)), abs=1e-4) and out['message'] == 'kkt'
+    halved = trust_region(fg, z0, lo, hi, feasible=lambda z: z @ z <= 1.0, maxiter=10)
+    assert np.max(np.abs(halved['z'] - z0)) < 1e-5
+
+
 def test_a_design_variable_at_zero_takes_no_continuation_steps() -> None:
     # (sized against its own value, a variable at 0 took a 1e-7 step in thousands of warm solves: the whoop's prop pitch,
     # 2026-11-25)
