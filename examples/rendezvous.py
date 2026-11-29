@@ -281,11 +281,23 @@ def solve(case: Case = Case(), verbose: bool = False) -> dict:  # noqa: B008 - a
 #   bounds' barrier, which held the throttle at 0.18 throughout (a min-energy shape, 13.8 km/s) and still met the
 #   tolerance, 2026-11-23.
 HOHMANN_CASE = replace(Case(), thrust_n=5.0, vinf_kms=0.0, window=(0.65, 0.78), segments=100, homotopy=(0.5, 1.0))
+# - Its transfer has local optima about 0.7 % apart in the speed change (5.605 and 5.64 km/s), and which one a homotopy
+#   reaches turns on roundoff: forward-over-forward Hessians perturbed by 1e-15 moved it from one to the other, and of
+#   four homotopies and four windows each Hessian form reached the better one only on some, 2026-11-29. The check is
+#   ``best_of`` over HOHMANN_WINDOWS, the least speed change kept.
+HOHMANN_WINDOWS = ((0.65, 0.78), (0.65, 0.80), (0.65, 0.85))
+
+
+def best_of(case: Case, windows: tuple[tuple[float, float], ...]) -> dict:
+    """``solve`` in each arrival window, the converged one of least speed change (a multistart over local optima)."""
+    outs = [solve(replace(case, window=w)) for w in windows]
+    converged = [o for o in outs if o['converged']] or outs
+    return min(converged, key=lambda o: o['dv_kms'])
 
 
 def main(argv: list[str]) -> dict:
     case = HOHMANN_CASE if '--hohmann' in argv else Case()
-    out = solve(case, verbose='--verbose' in argv)
+    out = best_of(case, HOHMANN_WINDOWS) if '--hohmann' in argv else solve(case, verbose='--verbose' in argv)
     h = hohmann(case)
     print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in out.items() if k not in ('X', 'U', 'prob', 'origin', 'target')})
     print('Hohmann:', {k: round(h[k], 4) for k in ('dv_kms', 'flight_yr', 'lead_deg')})

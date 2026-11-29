@@ -302,13 +302,16 @@ class Stages:
             return -lam @ dyn(z[:nx], z[nx:], m) + nu @ ineq(z[:nx], z[nx:], e)
 
         def hessian(x: Array, u: Array, m: Array, e: Array, lam: Array, nu: Array) -> Array:
-            return jax.jacfwd(jax.jacfwd(lagrangian))(jnp.concatenate([x, u]), m, e, lam, nu)
+            # (forward over reverse, jax.hessian: n gradient passes where forward over forward took n^2 directions; the
+            # rocket's 70-variable stages 0.64 s against 12.0 s, equal to 1.5e-16, 2026-11-29. Reverse mode makes inf x 0
+            # a NaN where forward mode may not: a model guards a square root or arcsin at its singular point)
+            return jax.hessian(lagrangian)(jnp.concatenate([x, u]), m, e, lam, nu)
 
         def hessian_eq(x: Array, u: Array, m: Array, e: Array, lam: Array, nu: Array, nuh: Array) -> Array:
             def f(z: Array) -> Array:
                 return lagrangian(z, m, e, lam, nu) + nuh @ defects(z[:nx], z[nx:], m)
 
-            return jax.jacfwd(jax.jacfwd(f))(jnp.concatenate([x, u]))
+            return jax.hessian(f)(jnp.concatenate([x, u]))
 
         self.raw: dict[str, Callable[..., Any]] = dict(dyn=dyn, ineq=ineq, defects=defects, hessian=hessian, hessian_eq=hessian_eq)
 

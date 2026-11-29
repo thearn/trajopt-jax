@@ -1,6 +1,6 @@
 """The rendezvous example's Hohmann check: with a strong engine and no launch speed, the least-propellant transfer
 between circular orbits approaches the impulsive Hohmann transfer (its speed change, and the first burn's centre and
-phase angle against the Hohmann departure's)."""
+phase angle against the Hohmann departure's), the best of a few arrival windows: the transfer has local optima."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import rendezvous as rz  # noqa: E402 - the example beside the tests
 
 
 def test_the_strong_engine_rendezvous_is_the_hohmann_transfer() -> None:
-    out, h = rz.solve(rz.HOHMANN_CASE), rz.hohmann(rz.HOHMANN_CASE)
+    out, h = rz.best_of(rz.HOHMANN_CASE, rz.HOHMANN_WINDOWS), rz.hohmann(rz.HOHMANN_CASE)
     assert out['converged']
     assert out['dv_kms'] == pytest.approx(h['dv_kms'], rel=0.005)  # (finite 10-day burns: gravity losses ~0.2 %)
     assert out['burn_centre_to_arrival_yr'] == pytest.approx(h['flight_yr'], abs=0.01)  # (about 4 days)
