@@ -176,7 +176,23 @@ class Stop:
         return [*(vel - e[0]), *(-vel - e[0])]
 
 
-Event = Gate | Point | Orbit | StateCap | Box | Touchdown | Stop
+@dataclass(frozen=True)
+class Speed:
+    """At the leg's end: speed at least ``lo`` (m/s), in any direction (a time-to-speed run: the least time from a
+    hover to a speed). Squared, so the row stays smooth at rest."""
+
+    lo: float
+    width: ClassVar[int] = 1
+
+    def columns(self) -> list[float]:
+        return [self.lo]
+
+    @staticmethod
+    def rows(s: Array, pos: Array, vel: Array, e: Array) -> list:
+        return [e[0] ** 2 - vel @ vel]
+
+
+Event = Gate | Point | Orbit | StateCap | Box | Touchdown | Stop | Speed
 
 
 @dataclass(frozen=True)
@@ -209,7 +225,7 @@ class Leg:
                 return pos, speed * np.array([-math.sin(th), math.cos(th), 0.0])
 
             return at(1.0)[0], tau, at
-        placed = [e for e in self.end if not isinstance(e, StateCap | Stop | Touchdown)]
+        placed = [e for e in self.end if not isinstance(e, StateCap | Stop | Touchdown | Speed)]
         b = placed[0].aim(start) if placed else a
         dist = float(np.linalg.norm(b - a))
         tau = float(np.clip(dist / speed, max(self.min_s, T_LEG_MIN), self.max_s))

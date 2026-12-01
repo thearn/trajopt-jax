@@ -145,6 +145,18 @@ def test_stop_ends_at_rest_and_matches_the_bang_bang_time() -> None:
     assert abs(float(res.X[-1, 1] * prob.ref[1])) < 1e-3
 
 
+def test_speed_ends_at_the_speed_in_the_least_time() -> None:
+    from trajopt_jax.events import Speed
+
+    v = 5.0  # (from rest with |a| <= 1: T = v)
+    prob = Stages(DoubleIntegrator(), np.array([0.0, 0.0, 0.0]), np.array([1.0]), (Leg((Speed(v),), max_s=30.0),), segments=20)
+    X, U = prob.path_seed(3.0)
+    res = ipm.solve(prob, X, U, prob.x0(X[0, -1]), max_iter=300, verbose=False)
+    assert res.converged, res.status
+    assert float(res.X[0, -1]) == pytest.approx(v, rel=5e-3)
+    assert float(res.X[-1, 1] * prob.ref[1]) == pytest.approx(v, rel=1e-3)
+
+
 def test_trajectory_gives_times_and_named_unscaled_states() -> None:
     d = 10.0
     prob = Stages(DoubleIntegrator(), np.array([0.0, 0.0, 0.0]), np.array([1.0]), (Leg((Point(d, None, None, tol=1e-3),), max_s=30.0),), segments=30)
