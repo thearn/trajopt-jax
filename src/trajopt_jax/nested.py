@@ -19,6 +19,7 @@ the span 33 % (314 iterations, 20 min) where 5 % steps take ~20 each; scipy's tr
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -40,6 +41,7 @@ TR_GTOL = 1e-4  # (the projected gradient's max at which it stops)
 TR_PRED_MIN = 1e-9  # (with constraints: the QP step's predicted reduction at which it stops, a KKT point)
 CORRECTIONS = 3  # (least-norm steps back onto the constraints a step's curvature left violated)
 
+SOLVED = ('converged', 'acceptable')  # (the IPM's statuses a solve must reach to count: a scenario's start, an outer step)
 Constraints = Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]  # (design -> (c, dc/d design), feasible at c >= 0)
 
 
@@ -133,7 +135,10 @@ class Nested:
         return np.concatenate([np.asarray(head), np.asarray(self.prob.x0(self.X[0, -1]))[len(head) :]]), to_head, len(head)
 
     def solve(self, design: np.ndarray, step: bool = False) -> tuple[float, np.ndarray]:
-        """One warm solve at ``design``: (objective, gradient); a step's result is not cached."""
+        """One warm solve at ``design``: (objective, gradient); a step's result is not cached. A solve short of
+        SOLVED returns an infinite objective (and its gradient, unchecked), which the trust region rejects: the wing's
+        co-design took a 500-iteration solve's lower objective and its 1e25 gradient as a step, and its BFGS model went
+        singular (E123, 2026-12-02)."""
         prob, p, t = self.prob, jnp.asarray(design), time.time()
         row, to_design = jax.vjp(self.stage_data, p)
         data = with_data(prob, np.asarray(row), self.base, self.columns)
@@ -145,7 +150,8 @@ class Nested:
             if res.lam0 is None:
                 raise ValueError("a design-dependent start needs the start rows' multipliers (IPMResult.lam0)")
             grad = grad + np.asarray(to_head(-jnp.asarray(res.lam0[:n_head]))[0])
-        if not np.all(np.isfinite(grad)):  # (a NaN gradient sent the outer loop to an all-NaN design: the whoop, 2026-11-25)
+        solved = res.status in SOLVED
+        if solved and not np.all(np.isfinite(grad)):  # (a NaN gradient sent the outer loop to an all-NaN design: the whoop, 2026-11-25)
             raise FloatingPointError(f'design gradient not finite at {design} ({res.status} after {res.iterations} iterations): {grad}')
         if res.converged:  # (the next solve starts from this one: warm only from a converged point)
             self.X, self.U, self.state, self.at = res.X, res.U, res.state, design.copy()
@@ -158,10 +164,10 @@ class Nested:
         self.log.append(line)
         print(f'{"step" if step else "eval"} {len(self.log)}: design {np.array2string(design, precision=4)} obj {res.obj:.6f} grad '
               f'{np.array2string(grad, precision=4)} {res.status} it {res.iterations} {line["seconds"]} s', flush=True)  # fmt: skip
-        out = (float(res.obj), grad)
+        out = (float(res.obj) if solved else math.inf, grad)
         if not step:
             self.cache[tuple(np.round(design, 9))] = out
-            if self.missions is not None:
+            if self.missions is not None and solved:
                 grads = [to_design(jnp.asarray(data_sensitivity(prob, res.X, res.U, res.state, columns=self.columns, part=part)))[0]
                          for part in self.missions]  # fmt: skip
                 self.per_mission[tuple(np.round(design, 9))] = (mission_objectives(prob, res.X), np.asarray(grads))
@@ -245,9 +251,6 @@ def scenarios(
 
     region = Region(lo, hi, feasible, constraints)
     return outer(objective, np.asarray(start, float), region, maxiter, inners[0].scale, lambda: sum(len(i.log) for i in inners))
-
-
-SOLVED = ('converged', 'acceptable')  # (the IPM's statuses a scenario's start solve must reach)
 
 
 def _feasible_start(inners: list[Nested], start: np.ndarray) -> None:
@@ -387,6 +390,8 @@ def trust_region(
     QP's predicted reduction, TR_PRED_MIN), the radius (TR_RADIUS_MIN) or ``maxiter``."""
     region = Region(lo, hi, feasible, constraints)
     f, gz = fg(z)
+    if not np.isfinite(f):
+        raise ValueError(f'the start is not solved (objective {f}): start from a design the inner problem solves')
     B = np.eye(len(z)) * max(np.linalg.norm(gz), 1e-12) / TR_RADIUS0  # (the first step: the radius, along -g)
     radius, message, it = TR_RADIUS0, 'max_iter', 0
     lam = np.zeros(0)
@@ -403,11 +408,13 @@ def trust_region(
             p *= 0.5
         pred = -(gz @ p + 0.5 * p @ B @ p)
         f1, g1 = fg(z + p)
-        ratio = (f - f1) / pred if pred > 0 else -1.0
-        y = g1 - gz  # (BFGS on every trial: its gradients are exact either way; with constraints the Lagrangian's)
-        if constraints is not None:
-            y = y - (constraints(z + p)[1] - constraints(z)[1]).T @ lam
-        B = _bfgs(B, p, y, constraints is not None)
+        solved = np.isfinite(f1)  # (an unsolved trial: rejected, and its gradient kept out of the model)
+        ratio = (f - f1) / pred if pred > 0 and solved else -1.0
+        if solved:
+            y = g1 - gz  # (BFGS on every solved trial: its gradients are exact either way; with constraints the Lagrangian's)
+            if constraints is not None:
+                y = y - (constraints(z + p)[1] - constraints(z)[1]).T @ lam
+            B = _bfgs(B, p, y, constraints is not None)
         step = np.max(np.abs(p))
         print(f'outer {it}: f {f:.6f} -> {f1:.6f} ratio {ratio:.2f} step {step:.3f} radius {radius:.3f}', flush=True)
         if ratio >= TR_ACCEPT:
