@@ -12,7 +12,7 @@ from trajopt_jax import ipm
 from trajopt_jax._jax import jnp
 from trajopt_jax.envelope import data_sensitivity, with_data
 from trajopt_jax.events import Leg, Point
-from trajopt_jax.nested import Nested, trust_region
+from trajopt_jax.nested import SOLVED, Nested, trust_region
 from trajopt_jax.stages import Stages
 
 D, C = 10.0, 0.1
@@ -88,9 +88,30 @@ def test_a_design_variable_at_zero_takes_no_continuation_steps() -> None:
 def test_a_nan_design_gradient_stops_the_run() -> None:
     prob = _problem(DataScaledIntegrator())
     X, U = prob.path_seed(3.0)
-    inner = Nested(prob, X, U, lambda p: jnp.sqrt(p - 1.0), max_iter=50)  # (sqrt at 0: an infinite slope)
+    # (the data p itself, solvable, plus 0 sqrt|p - 1|: an infinite slope times zero, a NaN gradient at p = 1)
+    inner = Nested(prob, X, U, lambda p: p + 0.0 * jnp.sqrt(jnp.abs(p - 1.0)), max_iter=300)
     with pytest.raises(FloatingPointError):
         inner(np.array([1.0]))
+
+
+def test_an_unsolved_design_returns_an_infinite_objective() -> None:
+    """p = 0.01 needs 44.7 s to cover d, past the leg's 30 s: the solve stops short of SOLVED and returns inf."""
+    prob = _problem(DataScaledIntegrator())
+    X, U = prob.path_seed(3.0)
+    inner = Nested(prob, X, U, lambda p: p, max_iter=40)
+    obj, _ = inner(np.array([0.01]))
+    assert obj == math.inf and inner.log[-1]['status'] not in SOLVED
+
+
+def test_trust_region_rejects_unsolved_trials_and_stops_at_the_edge() -> None:
+    """f = z falls toward the lower bound 0.1, but below 0.6 nothing solves (inf, a NaN gradient): the outer loop
+    rejects those trials, keeps NaN out of its model and ends inside the solved region, near its edge."""
+
+    def fg(z: np.ndarray) -> tuple[float, np.ndarray]:
+        return (math.inf, np.full(1, np.nan)) if z[0] < 0.6 else (float(z[0]), np.ones(1))
+
+    out = trust_region(fg, np.ones(1), np.array([0.1]), np.array([2.0]), maxiter=40)
+    assert 0.6 <= out['z'][0] < 0.65 and math.isfinite(out['f'])
 
 
 def test_check_agrees_with_the_re_solves_and_the_closed_form() -> None:
