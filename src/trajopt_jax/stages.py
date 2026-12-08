@@ -283,7 +283,7 @@ class Stages:
         rmax = jnp.array([ct.rate_max if ct.rate_max is not None else 1e6 for ct in model.controls])
         kcol, dcol = self._kcol, self._dcol
         constraints = model.constraints  # (read once, before tracing: a model's constraints are constants of the problem)
-        limits = [(lim, out_i[lim.output]) for lim in constraints]
+        checked = [(lim, out_i[lim.output]) for lim in constraints]
         nl = self.nl
         lev_lo = lev_hi = jnp.zeros(0)
         if nl:
@@ -319,13 +319,13 @@ class Stages:
                 for val, lo_c, hi_c in model.design_constraints(lev * jnp.asarray(self.design_var_ref)):
                     g += [jnp.where(e[3] > 0, r, -1.0) for r in _bound_rows(val, lo_c, hi_c)]
             if self.interior_constraints:
-                g += self._interior_rows(x, u, e, (s0, k0), (k1, h, term), limits)
+                g += self._interior_rows(x, u, e, (s0, k0), (k1, h, term), checked)
             return jnp.stack(g)
 
         return ineq
 
     def _interior_rows(
-        self, x: Array, u: Array, e: Array, start: tuple[Array, Array], step: tuple[Array, Array, Array], limits: list[tuple[Any, int]]
+        self, x: Array, u: Array, e: Array, start: tuple[Array, Array], step: tuple[Array, Array, Array], checked: list[tuple[Any, int]]
     ) -> list[Array]:
         """The path constraints at the stage's three collocation points (inactive on the terminal stage, whose dummy
         control row has no collocation states)."""
@@ -335,7 +335,7 @@ class Stages:
         ctrl = k0 + self._c[:, None] * (k1 - k0)
         _, inside = jax.vmap(lambda z, k, c: self._node(z, k, (k1 - k0) / h, e[self._dcol :], x, c))(Z, ctrl, self._c)
         rows: list[Array] = []
-        for lim, col in limits:
+        for lim, col in checked:
             for row in _bound_rows(inside[:, col], lim.lo, lim.hi):
                 rows.extend(jnp.where(term, -1.0, row))
         return rows
