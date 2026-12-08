@@ -23,6 +23,9 @@ class ControlSpec:
 
 @dataclass(frozen=True)
 class PathConstraint:
+    """Bounds on an output; omit fixed starts only when their data already fix a valid output."""
+
     output: str
     lo: float | None
     hi: float | None
+    at_fixed_start: bool = True

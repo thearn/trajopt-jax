@@ -71,10 +71,16 @@ class Stages:
     # solve at regularisation 1e10 with no accepted step, 2026-11-24)
     refs: dict = field(default_factory=dict)
     info: dict = field(default_factory=dict)
+    interior_constraints: bool = False
+    fixed_times: bool = False
+    # Explicit physical design-variable scales, in params() order; empty retains the starting-value scales.
+    design_refs: tuple[float, ...] = ()
     node_second_order: ClassVar[bool] = False
 
     def __post_init__(self) -> None:
         m = self.model
+        if self.fixed_times and any(leg.min_s != leg.max_s for leg in self.legs):
+            raise ValueError('fixed_times requires equal minimum/maximum duration on every leg')
         self.ns, self.nc = len(m.states), len(m.controls)
         unknown = set(self.refs) - {s.name for s in m.states}
         if unknown:
@@ -85,13 +91,18 @@ class Stages:
         p0 = np.asarray(m.params(), float)
         self.nl = len(p0) if self.codesign else 0
         self.design_var_ref = np.where(np.abs(p0) > 1.0, np.abs(p0), 1.0)  # (design variables over their start, at least 1)
+        if len(self.design_refs):
+            scales = np.asarray(self.design_refs, float)
+            if scales.shape != p0.shape or not np.isfinite(scales).all() or np.any(scales <= 0.0):
+                raise ValueError('design_refs must have one finite positive scale per model parameter')
+            self.design_var_ref = scales
         self._il = slice(self.ns + self.nc, self.ns + self.nc + self.nl)
         self.nx, self.nu = self.ns + self.nc + self.nl + 1, self.nc + 1 + 3 * self.ns
         free_states = [self.si[n] for n in self.start_free]
         if len(free_states) != len(set(free_states)) or self.si['cost'] in free_states:
             raise ValueError('start_free: each state once, never the cost')
         # (the design variables when co-designing, the leg time, and the start states left free)
-        self.free = np.concatenate([np.asarray(free_states, int), np.arange(self.ns + self.nc, self.nx)])
+        self.free = np.concatenate([np.asarray(free_states, int), np.arange(self.ns + self.nc, self.nx - int(self.fixed_times))])
         # (each leg's stage count: its own, or the problem's; a short or fast-changing leg can be refined alone)
         # (each leg's stages: its mesh (fractions of its time), or its own count, or the problem's, uniform)
         meshes = [
@@ -106,7 +117,7 @@ class Stages:
         self.leg_start = [0, *np.cumsum(self.leg_S).tolist()]
         self.S, self.N = self.segments, int(self.leg_start[-1])
         self.stage_leg = np.repeat(np.arange(len(self.legs)), self.leg_S)
-        self.nh = 3 * self.ns
+        self.nh = 3 * self.ns + int(self.fixed_times)
         self._c, self._D = (jnp.asarray(a) for a in radau_iia3())
         self._p = jnp.asarray(m.params())
         self.kinds = list(dict.fromkeys([*(type(ev) for leg in self.legs for ev in (*leg.end, *leg.along)), *map(type, self.start_events)]))
@@ -131,12 +142,15 @@ class Stages:
             self._kcol[kind] = col
             col += 1 + kind.width
         self._dcol = col
-        self._im = 3 + self.ns + self.nc  # (masks: the stage's fraction of its leg's time, then the model's data)
+        self._im = 3 + self.ns + self.nc + int(self.fixed_times)
         masks = np.zeros((N, self._im + 1 + nd))
         last = {L0[p + 1] - 1 for p in range(len(self.legs))}
         masks[:, 0] = [1.0 if k in last else 0.0 for k in range(N)]
         masks[:, 1] = [self.legs[self.stage_leg[k]].cost_weight for k in range(N)]
         masks[:, self._im] = self.frac
+        if self.fixed_times:
+            for p, leg in enumerate(self.legs):
+                masks[L0[p + 1] - 1, self._im - 1] = self.legs[min(p + 1, len(self.legs) - 1)].min_s - leg.min_s
         ends = np.zeros((N + 1, col + nd))
         ends[N, 0] = 1.0
         ends[0, 3] = 1.0
@@ -179,6 +193,8 @@ class Stages:
     def x0(self, tau: float) -> np.ndarray:
         """The start (scaled states, start controls, [scaled design variables], the first leg's duration ``tau``)."""
         lev = np.asarray(self.model.params(), float)[: self.nl] / self.design_var_ref[: self.nl]
+        if self.fixed_times:
+            tau = self.legs[0].min_s
         return np.concatenate([np.asarray(self.start) / self.ref, self.start_u, lev, [tau]])
 
     def design(self, x: np.ndarray) -> np.ndarray:
@@ -215,9 +231,11 @@ class Stages:
         return out
 
     # -------------------------------------------------------------------------------------------------- the stages
-    def _node(self, s: Array, u: Array, rate: Array, data: Array, x: Array | None = None) -> tuple[Array, Array]:
+    def _node(self, s: Array, u: Array, rate: Array, data: Array, x: Array | None = None, fraction: Array = 0.0) -> tuple[Array, Array]:
         """The model at unscaled ``s``; its design variables from the stage state ``x`` when co-designing."""
         p = x[self._il] * jnp.asarray(self.design_var_ref) if (self.nl and x is not None) else self._p
+        if hasattr(self.model, 'node_data'):
+            data = self.model.node_data(data, fraction)
         return self.model.rhs(s, u, rate, p, data)
 
     def _dynamics(self) -> Callable[..., Any]:
@@ -242,9 +260,12 @@ class Stages:
             Z = u[nc + 1 :].reshape(3, ns)
             Y = jnp.concatenate([s0[None], Z])
             ctrl = (1.0 - c[:, None]) * k0[None] + c[:, None] * k1[None]
-            fz = jax.vmap(lambda z, k: self._node(z * ref, k, rate, m[im + 1 :], x)[0])(Z, ctrl)
+            fz = jax.vmap(lambda z, k, c: self._node(z * ref, k, rate, m[im + 1 :], x, c)[0])(Z, ctrl, self._c)
             fz = fz.at[:, ci].multiply(m[1])  # (the cost's rate times the leg's weight)
-            return (D @ Y - h * fz / ref).ravel()
+            residual = (D @ Y - h * fz / ref).ravel()
+            if self.fixed_times:
+                residual = jnp.concatenate([residual, jnp.atleast_1d(u[nc] - m[im - 1])])
+            return residual
 
         return defects
 
@@ -272,9 +293,14 @@ class Stages:
             g = []
             for lim in constraints:
                 v = out[out_i[lim.output]]
-                g += ([lim.lo - v] if lim.lo is not None else []) + ([v - lim.hi] if lim.hi is not None else [])
+                rows = ([lim.lo - v] if lim.lo is not None else []) + ([v - lim.hi] if lim.hi is not None else [])
+                if not getattr(lim, 'at_fixed_start', True):
+                    fixed_start = (e[4] > 0) | ((e[3] > 0) & (not self.start_free))
+                    rows = [jnp.where(fixed_start, -1.0, row) for row in rows]
+                g += rows
             box = [*(lo - k1), *(k1 - hi), *(k1 - k0 - rmax * h), *(k0 - k1 - rmax * h)]
-            g += [jnp.where(term, -1.0, r) for r in box] + [e[1] - tau, tau - e[2]]
+            duration_rows = [-jnp.ones(()), -jnp.ones(())] if self.fixed_times else [e[1] - tau, tau - e[2]]
+            g += [jnp.where(term, -1.0, r) for r in box] + duration_rows
             s_end = x[:ns] * ref  # (the state arriving: at a junction, the last mission's end, which its end events judge)
             pos, vel = model.pose(s_end)
             for kind, col in kcol.items():
@@ -288,6 +314,15 @@ class Stages:
                     g += [
                         jnp.where(e[3] > 0, r, -1.0) for r in ([lo_c - val] if lo_c is not None else []) + ([val - hi_c] if hi_c is not None else [])
                     ]
+            if self.interior_constraints:
+                # The terminal dummy U has no collocation states.
+                Z = jnp.where(term, jnp.broadcast_to(s0, (3, ns)), u[nc + 1 :].reshape(3, ns)) * ref
+                ctrl = k0 + self._c[:, None] * (k1 - k0)
+                _, inside = jax.vmap(lambda z, k, c: self._node(z, k, (k1 - k0) / h, e[dcol:], x, c))(Z, ctrl, self._c)
+                for lim in constraints:
+                    vals = inside[:, out_i[lim.output]]
+                    for row in ([lim.lo - vals] if lim.lo is not None else []) + ([vals - lim.hi] if lim.hi is not None else []):
+                        g.extend(jnp.where(term, -1.0, row))
             return jnp.stack(g)
 
         return ineq
@@ -320,7 +355,14 @@ class Stages:
 
         self._f, self._g, self._h = (jax.jit(jax.vmap(fn)) for fn in (dyn, ineq, defects))
         self._fj, self._gj, self._hj = (with_jac(fn) for fn in (dyn, ineq, defects))
-        self.ng = int(ineq(jnp.ones(nx), jnp.ones(self.nu), jnp.asarray(self.ends[0])).shape[0])
+        self.ng = int(
+            jax.eval_shape(
+                ineq,
+                jax.ShapeDtypeStruct((nx,), jnp.float64),
+                jax.ShapeDtypeStruct((self.nu,), jnp.float64),
+                jax.ShapeDtypeStruct(self.ends[0].shape, self.ends.dtype),
+            ).shape[0]
+        )
 
     def evaluate(self, X: np.ndarray, U: np.ndarray, jac: bool, data: tuple | None = None) -> dict:
         """Dynamics defects c, inequalities g (stages 0..N, the last with zero controls), stage equalities h and, with
@@ -403,16 +445,63 @@ class Stages:
             w0, fk = float(self.frac[L0[p] : k].sum()), float(self.frac[k])
             Y = [np.asarray(state_at(p, w0 + ck * fk), float) / ref for ck in c]
             u = np.asarray(control_at(p, w0), float) if control_at is not None else np.asarray(self.start_u, float)
+            u_next = np.asarray(control_at(p, w0 + fk), float) if control_at is not None else np.asarray(self.start_u, float)
             last = j == S - 1
             nxt = taus[min(p + 1, len(taus) - 1)]
             # (at a junction the stage's state is the last mission's end, its start reset from the data)
             y0 = U[k - 1][nc + 1 + 2 * ns :] if k in self.junctions else Y[0]
             X[k] = np.concatenate([y0, u, lev0, [taus[p]]])
-            U[k] = np.concatenate([u, [nxt - taus[p] if last else 0.0], *Y[1:]])
+            U[k] = np.concatenate([u_next, [nxt - taus[p] if last else 0.0], *Y[1:]])
         u_end = np.asarray(control_at(len(taus) - 1, 1.0), float) if control_at is not None else np.asarray(self.start_u, float)
         X[self.N] = np.concatenate([U[-1][nc + 1 + 2 * ns :], u_end, lev0, [taus[-1]]])
         X[0, :ns] = np.asarray(self.start) / ref
         return X, U
+
+
+def feasibility(prob: Stages, X: np.ndarray, U: np.ndarray, tol: float = 1e-6) -> dict:
+    """Audit primal feasibility independently of a solver's convergence flag.
+
+    All physical path constraints are checked at the Radau points, even when
+    ``interior_constraints`` was not requested during optimization.
+    """
+    ev = prob.evaluate(X, U, False)
+    fixed = np.setdiff1d(np.arange(prob.nx), prob.free)
+    initial = (X[0] - prob.x0(float(X[0, -1])))[fixed]
+    nc, ns = prob.nc, prob.ns
+    out_i = {name: i for i, name in enumerate(prob.model.outputs)}
+
+    def inside(x: Array, u: Array, m: Array) -> Array:
+        _, k0 = prob._stage_start(x, m, 2)
+        h = x[-1] * m[prob._im]
+        states = u[nc + 1 :].reshape(3, ns) * jnp.asarray(prob.ref)
+        controls = k0 + prob._c[:, None] * (u[:nc] - k0)
+        _, outputs = jax.vmap(lambda s, k, c: prob._node(s, k, (u[:nc] - k0) / h, m[prob._im + 1 :], x, c))(states, controls, prob._c)
+        rows = []
+        for bound in prob.model.constraints:
+            values = outputs[:, out_i[bound.output]]
+            rows += ([bound.lo - values] if bound.lo is not None else []) + ([values - bound.hi] if bound.hi is not None else [])
+        return jnp.concatenate(rows) if rows else jnp.zeros(0)
+
+    interior = np.asarray(jax.jit(jax.vmap(inside))(jnp.asarray(X[:-1]), jnp.asarray(U), jnp.asarray(prob.masks)))
+    arrays = dict(initial=initial, dynamics=ev['c'], collocation=ev['h'], inequality=ev['g'], interior=interior)
+    omitted = tuple(c for c in prob.model.constraints if not getattr(c, 'at_fixed_start', True))
+    if omitted:
+
+        def starts(x: Array, u: Array, e: Array) -> Array:
+            s, control = prob._stage_start(x, e, 4)
+            _, outputs = prob._node(s * jnp.asarray(prob.ref), control, jnp.zeros(prob.nc), e[prob._dcol :], x)
+            rows = []
+            for bound in omitted:
+                v = outputs[out_i[bound.output]]
+                rows += ([bound.lo - v] if bound.lo is not None else []) + ([v - bound.hi] if bound.hi is not None else [])
+            active = (e[4] > 0) | ((e[3] > 0) & (not prob.start_free))
+            return jnp.where(active, jnp.asarray(rows), -1.0)
+
+        Uz = np.vstack([U, np.zeros((1, prob.nu))])
+        arrays['fixed_start'] = np.maximum(np.asarray(jax.jit(jax.vmap(starts))(jnp.asarray(X), jnp.asarray(Uz), jnp.asarray(prob.ends))), 0)
+    finite = all(np.isfinite(a).all() for a in (*arrays.values(), X, U, np.asarray(ev['obj'])))
+    violations = {k: float(np.max(np.maximum(a, 0) if k in ('inequality', 'interior') else np.abs(a), initial=0)) for k, a in arrays.items()}
+    return dict(finite=bool(finite), feasible=bool(finite and max(violations.values()) <= tol), tolerance=tol, **violations)
 
 
 @dataclass(frozen=True)

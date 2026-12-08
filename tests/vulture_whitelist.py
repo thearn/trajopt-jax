@@ -12,6 +12,7 @@ reference._IpoptStages.intermediate
 refine.solve_refined
 stages.Model.Model
 stages.Stages.design
+stages.feasibility
 stages.Stages.path_seed
 stages.Stages.trajectory  # (the vehicles export solutions with it)
 nested.Nested  # (the vehicles' co-design drivers)
@@ -30,5 +31,6 @@ reference._IpoptStages.alg_mod
 result.IPMResult.iterations
 result.IPMResult.wall_s
 specs.StateSpec.unit
+specs.PathConstraint.at_fixed_start
 stages.Model.u_rate
 # whitelist-audit: on

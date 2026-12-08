@@ -31,6 +31,33 @@ Examples, each with a notebook that states the problem's equations:
 - **Mesh refinement.** Passes that split the stages where the solution needs resolution.
 - **Checked** against closed-form optima (double integrator, brachistochrone) and IPOPT on the same problems.
 
+`Stages(..., interior_constraints=True)` additionally enforces the model's path
+constraints at all three Radau points, not only stage boundaries. The default
+remains unchanged. `trajopt_jax.stages.feasibility(prob, X, U)` independently
+audits fixed initial values, state/design continuity, collocation defects, finite
+values and physical path constraints at boundaries and interior points, regardless
+of the solver's termination flag. Dense forward replay and mesh refinement are
+still needed to detect violations between those points.
+
+`ipm.solve` returns the iterate whose residuals passed its convergence test, not
+the subsequent unevaluated step. This applies to both strict and acceptable
+termination; `result.status` distinguishes them. Independent primal audits
+remain necessary.
+
+For an identical NLP, `ipm.solve(..., resume=result.state)` preserves the native
+slacks, barrier, filter and regularization. Supply that checkpoint's `X` and `U`;
+fixed starts and problem data must match. Host stopping counters restart
+conservatively. This differs from `warm=result.state`, which initializes a
+neighbouring problem from the multipliers but reconstructs slacks and resets the
+filter. External IPOPT checkpoints cannot be treated as native IPM state.
+
+The optional IPOPT reference supports `compact_jacobian=True`: it checks every
+full derivative vector and restarts with an expanded pattern if an omitted entry
+becomes nonzero. Its optional `max_wall_s` shares a budget across preparation and
+restarts, but cannot interrupt a factorization mid-step; use an external timeout
+for a hard deadline. Returned checkpoints identify reconstructed slacks and any
+unavailable duals. Neither a saved checkpoint nor compact sparsity certifies KKT.
+
 ## Solving
 
 The default way to solve and co-design, the checks before a result is trusted, and what to try when a solve does
