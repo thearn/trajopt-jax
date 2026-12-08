@@ -67,39 +67,116 @@ def riccati_kkt(lqr: LQR, x0: np.ndarray, free: Any) -> tuple:
 
 
 def solve_ipopt(
-    prob: StageProblem, X: np.ndarray, U: np.ndarray, x0: np.ndarray, max_iter: int = 1000, tol: float = 1e-6, print_file: str | None = None
+    prob: StageProblem,
+    X: np.ndarray,
+    U: np.ndarray,
+    x0: np.ndarray,
+    max_iter: int = 1000,
+    tol: float = 1e-6,
+    print_file: str | None = None,
+    *,
+    compact_jacobian: bool = False,
+    max_wall_s: float | None = None,
 ) -> IPMResult:
     """IPOPT on the stage problem, its own limited-memory quasi-Newton Hessian: the reference the device solver's gates
     are checked against on the same stages. Needs cyipopt with a recent libstdc++ preloaded (scripts/jaxtx_solve.py).
     On the 2-gate course, Radau stages, it converged where per-stage damped BFGS blocks stalled (20 stages: 1.9288 s in
     67 iterations, 75 s, against the blocks' 2.0601 s at 1000; 10 stages 1.9312 s in 122, 69 s, against 872 and 444 s);
     a partitioned form (Griewank and Toint: element blocks for the path inequalities and each collocation point)
-    wandered to slow feasible points. Both removed on 2026-11-22; the record is doc/PLAN-interop.md."""
+    wandered to slow feasible points. Both removed on 2026-11-22; the record is doc/PLAN-interop.md.
+
+    Optional Jacobian compaction checks every full derivative evaluation and restarts with an expanded pattern if
+    any omitted entry becomes nonzero. No tolerance-based sparsity inference is used. The optional wall budget
+    includes preparation and all restarts; a budget checkpoint without IPOPT duals is explicitly labelled."""
     import cyipopt
 
-    nlp_problem = _IpoptStages(prob, x0)
-    nlp = cyipopt.Problem(
-        n=nlp_problem.nz, m=len(nlp_problem.cl), problem_obj=nlp_problem, lb=np.full(nlp_problem.nz, -1e20), ub=np.full(nlp_problem.nz, 1e20),
-        cl=nlp_problem.cl, cu=np.zeros(len(nlp_problem.cl)),
-    )  # fmt: skip
-    # acceptable: the last digits of dual infeasibility stall (10 stages: 1.9413 s by iteration ~600, then 1400 more)
-    opts = dict(max_iter=max_iter, tol=tol, mu_strategy='adaptive', print_level=5, linear_solver='mumps', acceptable_tol=1e-4, acceptable_iter=15)
-    opts |= dict(hessian_approximation='limited-memory', limited_memory_max_history=6)
-    for k, v in opts.items():
-        nlp.add_option(k, v)
-    if print_file:
-        nlp.add_option('output_file', print_file)
-    z0 = np.concatenate([X.ravel(), U.ravel()])
-    nj = len(nlp_problem.jacobian(z0))
-    if nj != len(nlp_problem.jr):
-        raise ValueError(f'pattern sizes: jacobian {nj} values for {len(nlp_problem.jr)} indices')
+    from trajopt_jax._jax import jnp
+    from trajopt_jax.ipm import initial_state
+
+    if max_wall_s is not None and (not np.isfinite(max_wall_s) or max_wall_s <= 0):
+        raise ValueError('positive finite IPOPT wall-time budget required')
     t0 = time.time()
-    z, info = nlp.solve(z0)
+    nlp_problem = _IpoptStages(prob, x0)
+    z0 = np.concatenate([X.ravel(), U.ravel()])
+    if compact_jacobian:
+        keep = nlp_problem.full_jacobian(z0) != 0
+        nlp_problem.keep = keep
+        print(f'checked Jacobian entries {keep.sum()}/{len(nlp_problem.jr)}', flush=True)
+    nj = len(nlp_problem.jacobian(z0))
+    if nj != len(nlp_problem.jacobianstructure()[0]):
+        raise ValueError('Jacobian values and declared pattern sizes differ')
+    restarts, offset, duals_available = 0, 0, True
+    while True:
+        remaining_s = None if max_wall_s is None else max_wall_s - (time.time() - t0)
+        if offset >= max_iter or (remaining_s is not None and remaining_s <= 0):
+            z, duals_available = z0, False
+            info: dict[str, Any] = dict(
+                status=-1 if offset >= max_iter else -5,
+                obj_val=nlp_problem.objective(z0),
+                mult_g=np.zeros(len(nlp_problem.cl)),
+                mult_x_L=np.zeros(nlp_problem.nz),
+                mult_x_U=np.zeros(nlp_problem.nz),
+            )
+            break
+        nlp = cyipopt.Problem(
+            n=nlp_problem.nz,
+            m=len(nlp_problem.cl),
+            problem_obj=nlp_problem,
+            lb=np.full(nlp_problem.nz, -1e20),
+            ub=np.full(nlp_problem.nz, 1e20),
+            cl=nlp_problem.cl,
+            cu=np.zeros(len(nlp_problem.cl)),
+        )
+        opts = dict(
+            max_iter=max_iter - offset, tol=tol, mu_strategy='adaptive', print_level=5, linear_solver='mumps', acceptable_tol=1e-4, acceptable_iter=15
+        )
+        opts |= dict(hessian_approximation='limited-memory', limited_memory_max_history=6)
+        if remaining_s is not None:
+            opts['max_wall_time'] = remaining_s
+        for k, v in opts.items():
+            nlp.add_option(k, v)
+        if print_file:
+            nlp.add_option('output_file', print_file if restarts == 0 else f'{print_file}.restart{restarts}')
+        try:
+            z, info = nlp.solve(z0)
+            break
+        except _SparsityChanged as changed:
+            z0, nlp_problem.keep = changed.z, changed.pattern
+            offset = max(offset + 1, nlp_problem.state['iters'])
+            restarts += 1
+            nlp_problem.state.update(offset=offset, iters=offset)
+            print(f'Jacobian expansion {restarts}: {nlp_problem.keep.sum()} entries; restart at iteration budget {offset}/{max_iter}', flush=True)
+        finally:
+            del nlp
     Xs, Us = nlp_problem.unpack(z)
     lam0 = np.zeros(prob.nx)
     lam0[nlp_problem.fixed] = info['mult_g'][: len(nlp_problem.fixed)]  # (as the IPM's: d obj*/d x0 = -lam0)
     st = nlp_problem.state
-    return IPMResult(Xs, Us, float(info['obj_val']), st['iters'], info['status'] == 0, time.time() - t0, st['history'], lam0)
+    mu = st['history'][-1]['mu'] if st['history'] else 1e-7
+    snapshot = initial_state(prob, Xs, Us, x0, mu)
+    ncs, ncd, nci = len(nlp_problem.fixed), prob.N * prob.nx, (prob.N + 1) * prob.ng
+    multipliers = np.asarray(info['mult_g'])
+    snapshot.update(
+        X=jnp.asarray(Xs),
+        s=jnp.asarray(np.maximum(-prob.evaluate(Xs, Us, False)['g'], 1e-16)),
+        lam=jnp.asarray(np.vstack([lam0, multipliers[ncs : ncs + ncd].reshape(prob.N, prob.nx)])),
+        v=jnp.asarray(multipliers[ncs + ncd : ncs + ncd + nci].reshape(prob.N + 1, prob.ng)),
+        nuh=jnp.asarray(multipliers[ncs + ncd + nci :].reshape(prob.N, prob.nh)),
+        z_l=jnp.asarray(info['mult_x_L']),
+        z_u=jnp.asarray(info['mult_x_U']),
+        reconstructed_slacks=jnp.asarray(1.0),
+        ipopt_duals_available=jnp.asarray(float(duals_available)),
+        jacobian_pattern_restarts=jnp.asarray(float(restarts)),
+        jacobian_nnz=jnp.asarray(float(len(nlp_problem.jacobianstructure()[0]))),
+    )
+    status = {0: 'converged', 1: 'acceptable', -1: 'max_iter', -5: 'wall_time'}.get(int(info['status']), f'ipopt_status_{info["status"]}')
+    return IPMResult(Xs, Us, float(info['obj_val']), st['iters'], info['status'] == 0, time.time() - t0, st['history'], lam0, snapshot, status)
+
+
+class _SparsityChanged(RuntimeError):
+    def __init__(self, z: np.ndarray, pattern: np.ndarray) -> None:
+        super().__init__('Jacobian acquired previously zero entries; expand the pattern before continuing')
+        self.z, self.pattern = z.copy(), pattern.copy()
 
 
 class _IpoptStages:
@@ -137,7 +214,8 @@ class _IpoptStages:
                 jc += list(b.ravel())
         self.jr, self.jc = np.array(jr), np.array(jc)
         self.cl = np.concatenate([np.zeros(ncs + ncd), np.full((N + 1) * ng, -1e20), np.zeros(N * nh)])
-        self.state: dict[str, Any] = {'z': None, 'ev': None, 'iters': 0, 'history': []}
+        self.keep: np.ndarray | None = None
+        self.state: dict[str, Any] = {'z': None, 'ev': None, 'iters': 0, 'offset': 0, 'history': []}
 
     @staticmethod
     def _ordered(blocks: list, N: int) -> list:
@@ -175,9 +253,19 @@ class _IpoptStages:
         return np.concatenate(parts + ([ev['h'].ravel()] if self.prob.nh else []))
 
     def jacobianstructure(self) -> tuple:
-        return self.jr, self.jc
+        return (self.jr, self.jc) if self.keep is None else (self.jr[self.keep], self.jc[self.keep])
 
     def jacobian(self, z: np.ndarray) -> np.ndarray:
+        values = self.full_jacobian(z)
+        if self.keep is None:
+            return values
+        if not np.isfinite(values).all():
+            return np.full(int(self.keep.sum()), np.nan)
+        if np.any((values != 0) & ~self.keep):
+            raise _SparsityChanged(z, self.keep | (values != 0))
+        return values[self.keep]
+
+    def full_jacobian(self, z: np.ndarray) -> np.ndarray:
         ev = self.at(z)
         N, nx = self.prob.N, self.prob.nx
         dyn = np.hstack([np.ones((N, nx)), -np.concatenate([ev['A'], ev['B']], axis=2).reshape(N, -1)])
@@ -188,8 +276,8 @@ class _IpoptStages:
         return np.concatenate(parts)
 
     def intermediate(self, alg_mod: int, iter_count: int, obj_value: float, inf_pr: float, inf_du: float, mu: float, *args: Any) -> bool:
-        self.state['iters'] = iter_count
-        self.state['history'].append(dict(it=iter_count, obj=obj_value, inf_pr=inf_pr, inf_du=inf_du, mu=mu))
+        self.state['iters'] = self.state['offset'] + iter_count
+        self.state['history'].append(dict(it=self.state['iters'], obj=obj_value, inf_pr=inf_pr, inf_du=inf_du, mu=mu))
         return True
 
 
