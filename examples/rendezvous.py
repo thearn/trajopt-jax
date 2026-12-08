@@ -226,7 +226,8 @@ def seed(prob: Stages, origin: Orbit, target: Orbit) -> tuple[np.ndarray, np.nda
         U[k] = np.concatenate([k_next, [0.0], *Y[1:]])
         k_prev = k_next
     X[N] = np.concatenate([state(1.0), k_prev, [tau]])
-    del ns
+    # (the free start's first guess is the problem's start, the planet's own state, as the start events expect)
+    X[0, :ns] = np.asarray(prob.start) / prob.ref
     return X, U
 
 
