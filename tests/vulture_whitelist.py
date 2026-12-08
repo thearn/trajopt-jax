@@ -1,8 +1,10 @@
 """Names vulture reports on src/trajopt_jax alone that tests, the projects or a framework use."""
 
 # ruff: noqa: B018
-from trajopt_jax import batch, envelope, nested, reference, refine, result, specs, stages
+from trajopt_jax import batch, checkpoint, envelope, nested, reference, refine, result, specs, stages
 
+checkpoint.save_checkpoint
+checkpoint.load_checkpoint
 envelope.with_data
 envelope.data_sensitivity
 reference._IpoptStages.objective

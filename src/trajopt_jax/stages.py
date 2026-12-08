@@ -47,6 +47,11 @@ class Model(Protocol):
     def pose(self, s: Array) -> tuple[Array, Array]: ...
 
 
+def _bound_rows(value: Array, lo: float | Array | None, hi: float | Array | None) -> list[Array]:
+    """The rows ``lo - value`` and ``value - hi`` (each <= 0 when held), for the bounds that are set."""
+    return ([lo - value] if lo is not None else []) + ([value - hi] if hi is not None else [])
+
+
 @dataclass
 class Stages:
     """The stage problem for ``model`` on ``legs`` from the start state ``start`` (unscaled) and control ``start_u``."""
@@ -278,6 +283,7 @@ class Stages:
         rmax = jnp.array([ct.rate_max if ct.rate_max is not None else 1e6 for ct in model.controls])
         kcol, dcol = self._kcol, self._dcol
         constraints = model.constraints  # (read once, before tracing: a model's constraints are constants of the problem)
+        limits = [(lim, out_i[lim.output]) for lim in constraints]
         nl = self.nl
         lev_lo = lev_hi = jnp.zeros(0)
         if nl:
@@ -293,7 +299,7 @@ class Stages:
             g = []
             for lim in constraints:
                 v = out[out_i[lim.output]]
-                rows = ([lim.lo - v] if lim.lo is not None else []) + ([v - lim.hi] if lim.hi is not None else [])
+                rows = _bound_rows(v, lim.lo, lim.hi)
                 if not getattr(lim, 'at_fixed_start', True):
                     fixed_start = (e[4] > 0) | ((e[3] > 0) & (not self.start_free))
                     rows = [jnp.where(fixed_start, -1.0, row) for row in rows]
@@ -311,21 +317,28 @@ class Stages:
                 g += [jnp.where(e[3] > 0, r, -1.0) for r in [*(lev_lo - lev), *(lev - lev_hi)]]
                 # (the model's design constraints on the design variables alone, e.g. a wing-loading cap: at stage 0)
                 for val, lo_c, hi_c in model.design_constraints(lev * jnp.asarray(self.design_var_ref)):
-                    g += [
-                        jnp.where(e[3] > 0, r, -1.0) for r in ([lo_c - val] if lo_c is not None else []) + ([val - hi_c] if hi_c is not None else [])
-                    ]
+                    g += [jnp.where(e[3] > 0, r, -1.0) for r in _bound_rows(val, lo_c, hi_c)]
             if self.interior_constraints:
-                # The terminal dummy U has no collocation states.
-                Z = jnp.where(term, jnp.broadcast_to(s0, (3, ns)), u[nc + 1 :].reshape(3, ns)) * ref
-                ctrl = k0 + self._c[:, None] * (k1 - k0)
-                _, inside = jax.vmap(lambda z, k, c: self._node(z, k, (k1 - k0) / h, e[dcol:], x, c))(Z, ctrl, self._c)
-                for lim in constraints:
-                    vals = inside[:, out_i[lim.output]]
-                    for row in ([lim.lo - vals] if lim.lo is not None else []) + ([vals - lim.hi] if lim.hi is not None else []):
-                        g.extend(jnp.where(term, -1.0, row))
+                g += self._interior_rows(x, u, e, (s0, k0), (k1, h, term), limits)
             return jnp.stack(g)
 
         return ineq
+
+    def _interior_rows(
+        self, x: Array, u: Array, e: Array, start: tuple[Array, Array], step: tuple[Array, Array, Array], limits: list[tuple[Any, int]]
+    ) -> list[Array]:
+        """The path constraints at the stage's three collocation points (inactive on the terminal stage, whose dummy
+        control row has no collocation states)."""
+        (s0, k0), (k1, h, term) = start, step
+        ns, nc, ref = self.ns, self.nc, jnp.asarray(self.ref)
+        Z = jnp.where(term, jnp.broadcast_to(s0, (3, ns)), u[nc + 1 :].reshape(3, ns)) * ref
+        ctrl = k0 + self._c[:, None] * (k1 - k0)
+        _, inside = jax.vmap(lambda z, k, c: self._node(z, k, (k1 - k0) / h, e[self._dcol :], x, c))(Z, ctrl, self._c)
+        rows: list[Array] = []
+        for lim, col in limits:
+            for row in _bound_rows(inside[:, col], lim.lo, lim.hi):
+                rows.extend(jnp.where(term, -1.0, row))
+        return rows
 
     # ------------------------------------------------------------------------------------------------- compiled
     def _compile(self, dyn: Callable[..., Any], defects: Callable[..., Any], ineq: Callable[..., Any]) -> None:

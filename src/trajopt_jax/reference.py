@@ -99,8 +99,9 @@ def solve_ipopt(
     nlp_problem = _IpoptStages(prob, x0)
     z0 = np.concatenate([X.ravel(), U.ravel()])
     if compact_jacobian:
-        nlp_problem.keep = nlp_problem.full_jacobian(z0) != 0
-        print(f'checked Jacobian entries {nlp_problem.keep.sum()}/{len(nlp_problem.jr)}', flush=True)
+        keep = nlp_problem.full_jacobian(z0) != 0
+        nlp_problem.keep = keep
+        print(f'checked Jacobian entries {keep.sum()}/{len(nlp_problem.jr)}', flush=True)
     nj = len(nlp_problem.jacobian(z0))
     if nj != len(nlp_problem.jacobianstructure()[0]):
         raise ValueError('Jacobian values and declared pattern sizes differ')
@@ -109,7 +110,7 @@ def solve_ipopt(
         remaining_s = None if max_wall_s is None else max_wall_s - (time.time() - t0)
         if offset >= max_iter or (remaining_s is not None and remaining_s <= 0):
             z, duals_available = z0, False
-            info = dict(
+            info: dict[str, Any] = dict(
                 status=-1 if offset >= max_iter else -5,
                 obj_val=nlp_problem.objective(z0),
                 mult_g=np.zeros(len(nlp_problem.cl)),

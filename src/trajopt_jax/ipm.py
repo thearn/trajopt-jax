@@ -254,6 +254,8 @@ class _Step:
             Hs = self._hessians(st, X, Uz)
             K, gx_g, gu_g = self.inequality_curvature(X, Uz, ends, Hs, v / s, v)
         else:
+            Hs = self._hessians(st, X, Uz)
+            K = self.barrier_curvature(Hs, Gx, Gu, v / s)
             gx_g = jnp.einsum('kij,ki->kj', Gx, v)
             gu_g = jnp.einsum('kij,ki->kj', Gu, v)
         gx = gx + gx_g
@@ -273,10 +275,6 @@ class _Step:
         stat, comp = stat / s_d, comp / s_c
         complementarity = jnp.abs(v * G).max() / s_c
         mu = jnp.where(jnp.maximum(jnp.maximum(stat, feas), comp) < 10.0 * mu, jnp.maximum(self.tol / 10, jnp.minimum(0.2 * mu, mu**1.5)), mu)
-        d = v / s
-        if not self.compact_inequalities:
-            Hs = self._hessians(st, X, Uz)
-            K = self.barrier_curvature(Hs, Gx, Gu, d)
         w = (-(v * s - mu) + v * r_g) / s
         if self.compact_inequalities:
             wx, wu = self.inequality_transpose(X, Uz, ends, w)
@@ -377,8 +375,8 @@ class _Step:
         k['first_growth_ok'] = self._growth_ok(c01, cd1, G1 + s1, H1, k) if self.max_residual_growth is not None else jnp.asarray(True)
         r_soc = a_p * k['r_g'] + (G1 + s1)
         w_c = (-(v * s - mu) + v * r_soc) / s
+        Uz = jnp.concatenate([U, jnp.zeros((1, self.nu))])
         if self.compact_inequalities:
-            Uz = jnp.concatenate([U, jnp.zeros((1, self.nu))])
             wx, wu = self.inequality_transpose(X, Uz, st['ends'], w_c)
         else:
             wx, wu = jnp.einsum('kji,kj->ki', k['Gx'], w_c), jnp.einsum('kji,kj->ki', k['Gu'], w_c)
